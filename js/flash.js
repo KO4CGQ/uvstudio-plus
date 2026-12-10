@@ -169,6 +169,9 @@ let logoBitmap = null;            // Uint8Array(1024) ST7565-native, after thres
 const flashBtn = document.getElementById('flashBtn');
 const flashAssetsBtn = document.getElementById('flashAssetsBtn');
 const flashSteps = document.getElementById('flashSteps');
+const flashRadioPrompt = document.getElementById('flashRadioPrompt');
+const flashRadioPromptText = document.getElementById('flashRadioPromptText');
+const flashSelectRadioBtn = document.getElementById('flashSelectRadioBtn');
 const dumpBtn = document.getElementById('dumpBtn');
 const restoreBtn = document.getElementById('restoreBtn');
 const firmwareFileInput = document.getElementById('firmwareFile');
@@ -657,7 +660,7 @@ function setFirmwareBuffer(buf, name = 'firmware.bin') {
 // ---------- CHIRP driver offer ----------
 // All stable F4HWN editions share the matching CHIRP driver release asset named
 // f4hwn.fusion.chirp.v<version>.py (one driver covers Fusion, FieldOps, Transfer,
-// Labs, UV-K1 and UV-K5 V3). After a successful flash, resolve the driver
+// Labs, Service, UV-K1 and UV-K5 V3). After a successful flash, resolve the driver
 // for the flashed version and offer it.
 const CHIRP_DRIVER_REPO = 'armel/uv-k1-k5v3-firmware-custom';
 
@@ -900,6 +903,16 @@ if (flashAssetsBtn) {
   });
 }
 
+// The USB device behind an opened port, in the log: the bootloader and the
+// firmware enumerate as different devices, which tells a radio still in DFU
+// mode from a firmware that does not answer.
+function logPortIdentity(serialPort) {
+  const info = serialPort?.getInfo?.() || {};
+  if (typeof info.usbVendorId !== 'number') return;
+  const hex = value => (value ?? 0).toString(16).padStart(4, '0');
+  log(`USB ${hex(info.usbVendorId)}:${hex(info.usbProductId)}`, 'info');
+}
+
 // W8LBZ fork: a Read clicked while the page auto-connects waits for that connect instead of racing it.
 let connecting = null;
 function connect(options = {}) {
@@ -922,6 +935,7 @@ async function connectNow(options = {}) {
     }
     log(t('openingPort'), 'info');
     await port.open({ baudRate: BAUDRATE, bufferSize: 65536 });
+    logPortIdentity(port);
     if (!toolsSerial.isOwner()) {
       try { await port.close(); } catch {}
       port = null;
@@ -1542,7 +1556,10 @@ flashBtn.addEventListener('click', async () => {
     failActiveFlashStep();
     log(t('flashError', e?.message ?? String(e)), 'error');
   } finally {
-    if (port) await disconnect();
+    // The wait for the radio may end holding the link without a port: it
+    // closes a silent port but keeps the link to reopen one, and it takes the
+    // link before opening a port that can still fail. Release that too.
+    if (port || toolsSerial.isOwner()) await disconnect();
     endToolsOperation(operation);
   }
 });
@@ -3455,10 +3472,81 @@ async function writeFirmwareAssets(slot, pack, ts, onProgress = null) {
 // the page reaches through the ports already granted to it). The firmware
 // keeps the screen blank until then. On timeout the "Install firmware assets"
 // button finishes the job.
+// That CDC device is not the bootloader's to the browser: a radio fresh out of
+// its box, or a browser that never opened the radio running F4HWN, has not
+// granted it, and only a click can. Past ASSET_SELECT_RADIO_MS without any
+// port, a "Select the radio" prompt under the steps asks for that click.
+// A port may also stay open and silent past ASSET_RESTART_RADIO_MS: the flash
+// port of a radio that did not leave the bootloader, or the port of a firmware
+// that does not answer. The same prompt then asks to switch the radio off and
+// on again. That silence counts from the last port that came or went by itself
+// (the radio switched off and on, a cable replugged), not from the ports this
+// wait closes and reopens on its own.
 const FW_VCP_INFO = Object.freeze({ usbVendorId: 0x36B7, usbProductId: 0xFFFF }); // App/usb/usbd_cdc_if.c
 const ASSET_RADIO_TIMEOUT_MS = 120000;
+const ASSET_SELECT_RADIO_MS = 6000;
+const ASSET_RESTART_RADIO_MS = 15000;
+// Time left to reach the radio once its port has just been granted.
+const ASSET_GRANT_GRACE_MS = 15000;
+// One opening of a port or one device-info request. Past this the browser call
+// is left behind and the wait goes on: a write or a close on a USB link gone
+// wrong may never settle, and would otherwise hold the step forever.
+const ASSET_PROBE_TIMEOUT_MS = 3000;
+// Unanswered requests (about 1.5 s each) before the port is closed and looked
+// for again. It may be the bootloader's USB link the browser still reports, or
+// a firmware whose USB went mute after one reply the host did not take in time:
+// it answers again only once the port is reopened, which raises DTR.
+const ASSET_SILENT_PROBES = 5;
 
-async function openRadioPortForAssets(flashPortInfo) {
+// The value of `promise`, or null once it failed or `ms` went by.
+function settleWithin(promise, ms) {
+  let timer = null;
+  return Promise.race([
+    Promise.resolve(promise).catch(() => null),
+    new Promise(resolve => { timer = setTimeout(resolve, ms, null); })
+  ]).finally(() => clearTimeout(timer));
+}
+
+// The wait under way (its `active` flag and `deadline`), for the prompt.
+let assetRadioWait = null;
+
+const RADIO_PROMPT_TEXT = Object.freeze({
+  select: 'flash_select_radio_hint',
+  restart: 'flash_restart_radio_hint'
+});
+
+// The prompt under the steps: null hides it, 'select' asks to grant the
+// firmware's port (with its button), 'restart' to switch the radio off and on.
+function showRadioPrompt(mode) {
+  if (!flashRadioPrompt) return;
+  flashRadioPrompt.hidden = !mode;
+  if (!mode) return;
+  const key = RADIO_PROMPT_TEXT[mode];
+  if (flashRadioPromptText && flashRadioPromptText.getAttribute('data-i18n') !== key) {
+    flashRadioPromptText.setAttribute('data-i18n', key);
+    flashRadioPromptText.textContent = t(key);
+  }
+  if (flashSelectRadioBtn) flashSelectRadioBtn.hidden = mode !== 'select';
+}
+
+// Grant the firmware's port: the wait loop finds it among the granted ports
+// on its next pass. A cancelled chooser leaves the prompt up.
+if (flashSelectRadioBtn) {
+  flashSelectRadioBtn.addEventListener('click', async () => {
+    try {
+      await navigator.serial.requestPort({ filters: [FW_VCP_INFO] });
+    } catch (e) {
+      return;
+    }
+    const wait = assetRadioWait;
+    if (wait?.active) wait.deadline = Math.max(wait.deadline, performance.now() + ASSET_GRANT_GRACE_MS);
+  });
+}
+
+// `wait.active` turns false once the wait is over: an opening left behind then
+// gives the port back instead of taking it. `avoid`, a port that stayed
+// silent, is tried last.
+async function openRadioPortForAssets(flashPortInfo, wait, avoid = null) {
   const matches = window.UVStudioSerial.portMatchesInfo;
   let ports;
   try {
@@ -3467,13 +3555,19 @@ async function openRadioPortForAssets(flashPortInfo) {
     return false;
   }
   const candidates = ports.filter(candidate => !candidate.readable &&
-    (matches(candidate, FW_VCP_INFO) || matches(candidate, flashPortInfo)));
+    (matches(candidate, FW_VCP_INFO) || matches(candidate, flashPortInfo)))
+    .sort((a, b) => (a === avoid) - (b === avoid));
   for (const candidate of candidates) {
     try {
       if (!toolsSerial.isOwner()) await toolsSerial.acquire({ source: 'tools' });
-      if (!toolsSerial.isOwner()) return false;
+      if (!wait.active || !toolsSerial.isOwner()) return false;
       await candidate.open({ baudRate: BAUDRATE, bufferSize: 65536 });
+      if (!wait.active) {
+        try { await candidate.close(); } catch (closeError) {}
+        return false;
+      }
       port = candidate;
+      logPortIdentity(port);
       reader = port.readable.getReader();
       writer = port.writable.getWriter();
       toolsSerialSession++;
@@ -3490,38 +3584,78 @@ async function openRadioPortForAssets(flashPortInfo) {
 
 async function installAssetsAfterFlash(pack) {
   const flashPortInfo = port?.getInfo?.() || null;
+  const wait = { active: true, deadline: performance.now() + ASSET_RADIO_TIMEOUT_MS };
+  let opening = null;
+  let silentProbes = 0;
+  let silentPort = null;
+  let portlessSince = null;
+  let countedPort = port;                  // the port the silence is counted on
+  let silentSince = performance.now();
+  let cycled = false;                      // this wait just closed a silent port
+  assetRadioWait = wait;
   setFlashStepWaiting('restart');
   log(t('fwAssetsWaitRadio'), 'info');
-  const deadline = performance.now() + ASSET_RADIO_TIMEOUT_MS;
-  while (performance.now() < deadline) {
-    if (!port || !writer) await openRadioPortForAssets(flashPortInfo);
-    let dev = null;
-    if (port && writer) {
-      try {
+  try {
+    while (performance.now() < wait.deadline) {
+      if (!port || !writer) {
+        silentProbes = 0;
+        // One opening at a time: one left behind may still be under way.
+        opening ||= openRadioPortForAssets(flashPortInfo, wait, silentPort)
+          .finally(() => { opening = null; });
+        await settleWithin(opening, ASSET_PROBE_TIMEOUT_MS);
+      }
+      if (port && writer) portlessSince = null;
+      else portlessSince ??= performance.now();
+      const now = performance.now();
+      const current = port && writer ? port : null;
+      if (current !== countedPort) {
+        if (!cycled) silentSince = now;    // came or went by itself
+        countedPort = current;
+      }
+      cycled = false;
+      if (portlessSince !== null && now - portlessSince >= ASSET_SELECT_RADIO_MS) {
+        showRadioPrompt('select');
+      } else if (current && now - silentSince >= ASSET_RESTART_RADIO_MS) {
+        showRadioPrompt('restart');
+      } else {
+        showRadioPrompt(null);
+      }
+      let dev = null;
+      if (port && writer) {
         readBuffer = [];
-        dev = await requestDeviceInfo({ timeoutMs: 1000, quiet: true });
-      } catch (e) {
-        dev = null;
+        dev = await settleWithin(requestDeviceInfo({ timeoutMs: 1000, quiet: true }),
+          ASSET_PROBE_TIMEOUT_MS);
+        // A port lost during the request went by itself: nothing to close.
+        if (!dev && port && ++silentProbes >= ASSET_SILENT_PROBES) {
+          silentPort = port;
+          cycled = true;
+          log(t('fwAssetsReopenPort'), 'info');
+          await settleWithin(disconnectPort({ reason: 'connection-error' }), ASSET_PROBE_TIMEOUT_MS);
+        }
       }
-    }
-    if (dev) {
-      setFlashStep('restart', 'done', 'flash_step_detected');
-      setFlashStep('assets', 'active');
-      try {
-        await writeFirmwareAssets(ASSET_RUNNING_SLOT, pack, dev.timestamp,
-          fraction => setFlashStepProgress('assets', fraction));
-        setFlashStep('assets', 'done', 'flash_step_done');
-        setFlashStepsComplete(true);
-        log(t('programmingComplete'), 'success');
-      } catch (e) {
-        setFlashStep('assets', 'error', 'flash_step_failed');
-        log(t('fwAssetsError', e?.message ?? String(e)), 'error');
-        pendingFirmwareAssets = pack;
-        log(t('fwAssetsReconnect'), 'info');
+      if (dev) {
+        setFlashStep('restart', 'done', 'flash_step_detected');
+        setFlashStep('assets', 'active');
+        try {
+          await writeFirmwareAssets(ASSET_RUNNING_SLOT, pack, dev.timestamp,
+            fraction => setFlashStepProgress('assets', fraction));
+          setFlashStep('assets', 'done', 'flash_step_done');
+          setFlashStepsComplete(true);
+          log(t('programmingComplete'), 'success');
+        } catch (e) {
+          setFlashStep('assets', 'error', 'flash_step_failed');
+          log(t('fwAssetsError', e?.message ?? String(e)), 'error');
+          pendingFirmwareAssets = pack;
+          log(t('fwAssetsReconnect'), 'info');
+        }
+        return;
       }
-      return;
+      await sleep(500);
     }
-    await sleep(500);
+  } finally {
+    wait.active = false;
+    if (assetRadioWait === wait) assetRadioWait = null;
+    showRadioPrompt(null);
   }
   setFlashStep('restart', 'error', 'flash_step_failed');
   pendingFirmwareAssets = pack;
@@ -3980,11 +4114,14 @@ const APP_ASSET_MAX = 0xF00;      // up to the end of the header sector
 const APP_MAGIC = 0x31504146;     // "FAP1"
 const APP_FLAG_COMMITTED = 1;
 const APP_WRITE_CHUNK = 128;      // keep the whole command under the 256 B VCP ring
+const APP_READ_CHUNK = 128;       // firmware reply stays below MAX_REPLY_SIZE
+const APP_ERASE_EXACT = 1;        // discard target settings when restoring a complete slot
 
 const MSG_APP_INFO = 0x0730, MSG_APP_INFO_RESP = 0x0731;
 const MSG_APP_ERASE = 0x0732, MSG_APP_ERASE_RESP = 0x0733;
 const MSG_APP_WRITE = 0x0734, MSG_APP_WRITE_RESP = 0x0735;
 const MSG_APP_VALIDATE = 0x0736, MSG_APP_VALIDATE_RESP = 0x0737;
+const MSG_APP_READ = 0x0760, MSG_APP_READ_RESP = 0x0761;
 
 // APP_ERR_* (0..9) -> i18n status keys.
 const APP_STATUS_KEY = ['appStateValid', 'appStateBadSlot', 'appStateEmpty', 'appStateAbi',
@@ -4335,8 +4472,9 @@ async function appInfo(slot, timeoutMs = 3000) {
   const data = await slotCommand(MSG_APP_INFO, Uint8Array.of(slot), MSG_APP_INFO_RESP, timeoutMs);
   return { slot, status: data[1], hdr: appParseHeader(data.subarray(2, 2 + APP_HDR_SIZE)) };
 }
-async function appErase(slot, ts) {
+async function appErase(slot, ts, exact = false) {
   const d = new Uint8Array(6); d[0] = slot; new DataView(d.buffer).setUint32(2, ts, true);
+  d[1] = exact ? APP_ERASE_EXACT : 0;
   return (await slotCommand(MSG_APP_ERASE, d, MSG_APP_ERASE_RESP, 30000))[1];
 }
 async function appWriteChunk(slot, offset, ts, chunk) {
@@ -4353,6 +4491,35 @@ async function appWriteChunkRetry(slot, offset, ts, chunk) {
 }
 async function appValidate(slot) {
   return (await slotCommand(MSG_APP_VALIDATE, Uint8Array.of(slot), MSG_APP_VALIDATE_RESP, 20000))[1];
+}
+async function appReadChunk(slot, offset, ts, length, timeoutMs = 3000) {
+  const d = new Uint8Array(12);
+  const dv = new DataView(d.buffer);
+  d[0] = slot;
+  dv.setUint32(2, offset, true);
+  dv.setUint16(6, length, true);
+  dv.setUint32(8, ts, true);
+  const data = await slotCommand(MSG_APP_READ, d, MSG_APP_READ_RESP, timeoutMs);
+  if (data.length < 8) throw new Error(t('flashReadError', flashAddress(appSlotAddress(slot) + offset)));
+  const reply = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const status = data[1];
+  if (status !== 0) throw new Error(appStatusText(status));
+  const returnedLength = reply.getUint16(2, true);
+  const returnedOffset = reply.getUint32(4, true);
+  if (data[0] !== slot || returnedOffset !== offset || returnedLength !== length ||
+      data.length < 8 + returnedLength) {
+    throw new Error(t('flashReadError', flashAddress(appSlotAddress(slot) + offset)));
+  }
+  return data.subarray(8, 8 + returnedLength);
+}
+async function hasAppSlotReadSupport(timestamp) {
+  try {
+    await appReadChunk(APP_SLOT_FIRST, 0, timestamp, 1, 1500);
+    return true;
+  } catch (error) {
+    if (error?.code === 'UVSTUDIO_SERIAL_SESSION_CHANGED' || !port) throw error;
+    return false;
+  }
 }
 // Slot info only tells that an app is there. Ask the firmware whether it can
 // launch it (ABI, API level, capabilities): the same check as on the radio.
@@ -4373,6 +4540,52 @@ function appSlotAddress(slot) {
 
 async function appReadSlotImage(slot, timestamp) {
   const image = new Uint8Array(APP_SLOT_STRIDE);
+  for (let offset = 0; offset < image.length; offset += APP_READ_CHUNK) {
+    const length = Math.min(APP_READ_CHUNK, image.length - offset);
+    image.set(await appReadChunk(slot, offset, timestamp, length), offset);
+  }
+  return image;
+}
+
+async function appVerifySlotImage(slot, expected, timestamp) {
+  for (let offset = 0; offset < expected.length; offset += APP_READ_CHUNK) {
+    const chunk = expected.subarray(offset, Math.min(offset + APP_READ_CHUNK, expected.length));
+    const actual = await appReadChunk(slot, offset, timestamp, chunk.length);
+    for (let index = 0; index < chunk.length; index++) {
+      if (actual[index] !== chunk[index]) {
+        throw new Error(t('flashVerifyError', flashAddress(appSlotAddress(slot) + offset + index)));
+      }
+    }
+  }
+}
+
+async function appWriteSlotImage(slot, image, timestamp) {
+  if (image.length !== APP_SLOT_STRIDE) throw new Error(appStatusText(5));
+  let status = await appErase(slot, timestamp, true);
+  if (status !== 0) throw new Error(appStatusText(status));
+
+  // Restore the complete source image, including its settings and mutable
+  // assets. Write the committed header last so an interrupted move cannot
+  // leave a partially restored slot looking valid.
+  for (let offset = APP_HDR_SIZE; offset < image.length; offset += APP_WRITE_CHUNK) {
+    const chunk = image.subarray(offset, Math.min(offset + APP_WRITE_CHUNK, image.length));
+    if (chunk.every(value => value === 0xff)) continue;
+    status = await appWriteChunkRetry(slot, offset, timestamp, chunk);
+    if (status !== 0) throw new Error(appStatusText(status));
+  }
+  const header = image.subarray(0, APP_HDR_SIZE);
+  if (!header.every(value => value === 0xff)) {
+    status = await appWriteChunkRetry(slot, 0, timestamp, header);
+    if (status !== 0) throw new Error(appStatusText(status));
+  }
+  await appVerifySlotImage(slot, image, timestamp);
+}
+
+// Firmware before the scoped slot-read command exposed reorder only through
+// the Labs raw-flash service. Keep that path as a compatibility fallback;
+// current Fusion uses the bounded app-slot protocol above.
+async function appReadSlotImageRaw(slot, timestamp) {
+  const image = new Uint8Array(APP_SLOT_STRIDE);
   const base = appSlotAddress(slot);
   for (let offset = 0; offset < image.length; offset += FLASH_DUMP_CHUNK) {
     const length = Math.min(FLASH_DUMP_CHUNK, image.length - offset);
@@ -4381,12 +4594,11 @@ async function appReadSlotImage(slot, timestamp) {
   return image;
 }
 
-async function appVerifySlotSector(expected, address, timestamp, crcSupported) {
+async function appVerifySlotSectorRaw(expected, address, timestamp, crcSupported) {
   if (crcSupported) {
     const actualCrc = await readExternalFlashCrc32(address, expected.length, timestamp);
     if (actualCrc === crc32Bytes(expected)) return;
   }
-
   for (let offset = 0; offset < expected.length; offset += FLASH_DUMP_CHUNK) {
     const chunk = expected.subarray(offset, Math.min(offset + FLASH_DUMP_CHUNK, expected.length));
     const actual = await readExternalFlashChunk(address + offset, chunk.length, timestamp);
@@ -4398,21 +4610,20 @@ async function appVerifySlotSector(expected, address, timestamp, crcSupported) {
   }
 }
 
-async function appWriteSlotImage(slot, image, timestamp, crcSupported) {
+async function appWriteSlotImageRaw(slot, image, timestamp, crcSupported) {
   const base = appSlotAddress(slot);
   for (let sectorOffset = 0; sectorOffset < APP_SLOT_STRIDE; sectorOffset += FLASH_SECTOR_SIZE) {
     const sector = image.subarray(sectorOffset, sectorOffset + FLASH_SECTOR_SIZE);
     const address = base + sectorOffset;
     if (crcSupported &&
         await readExternalFlashCrc32(address, sector.length, timestamp) === crc32Bytes(sector)) continue;
-
     await eraseExternalFlashSector(address, timestamp);
     for (let offset = 0; offset < sector.length; offset += FLASH_WRITE_CHUNK) {
       const chunk = sector.subarray(offset, Math.min(offset + FLASH_WRITE_CHUNK, sector.length));
       if (chunk.every(value => value === 0xff)) continue;
       await writeExternalFlashChunk(address + offset, chunk, timestamp);
     }
-    await appVerifySlotSector(sector, address, timestamp, crcSupported);
+    await appVerifySlotSectorRaw(sector, address, timestamp, crcSupported);
   }
 }
 
@@ -4930,24 +5141,30 @@ async function appRewriteOrderFlow(moves, validateTargets, operation, doneKey) {
     readBuffer = []; await sleep(300);
     const dev = await requestDeviceInfo();
     if (!(await appsProbe(dev))) return;
-    if (!(await hasExternalFlashSupport(dev.timestamp))) return;
+    const scopedSlotAccess = await hasAppSlotReadSupport(dev.timestamp);
+    if (!scopedSlotAccess && !(await hasExternalFlashSupport(dev.timestamp))) return;
 
     const sources = [...new Set(moves.map(move => move.source))];
     const images = new Map();
     log(t('appOrderReading'), 'info');
     for (let index = 0; index < sources.length; index++) {
       const slot = sources[index];
-      images.set(slot, await appReadSlotImage(slot, dev.timestamp));
+      images.set(slot, scopedSlotAccess
+        ? await appReadSlotImage(slot, dev.timestamp)
+        : await appReadSlotImageRaw(slot, dev.timestamp));
       updateProgress(((index + 1) / sources.length) * 35);
       await waitForProgressPaint();
     }
 
-    const crcSupported = await detectExternalFlashCrcSupport(dev.timestamp);
+    const crcSupported = !scopedSlotAccess && await detectExternalFlashCrcSupport(dev.timestamp);
     log(t('appOrderWriting'), 'info');
     for (let index = 0; index < moves.length; index++) {
       const move = moves[index];
       storageTouched = true;
-      await appWriteSlotImage(move.target, images.get(move.source), dev.timestamp, crcSupported);
+      if (scopedSlotAccess)
+        await appWriteSlotImage(move.target, images.get(move.source), dev.timestamp);
+      else
+        await appWriteSlotImageRaw(move.target, images.get(move.source), dev.timestamp, crcSupported);
       updateProgress(35 + ((index + 1) / moves.length) * 60);
       await waitForProgressPaint();
     }

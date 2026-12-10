@@ -54,6 +54,14 @@ test('adds presentation metadata without changing the app binary format', () => 
   assert.equal(catalog.appDetails('FoxHunt.app').category, 'radio');
   assert.equal(catalog.appDetails('EPIRB406.app').category, 'radio');
   assert.equal(catalog.appDetails('SigFinder.app').category, 'radio');
+  assert.deepEqual(catalog.appDetails('ChannelBook.app'), {
+    id: 'channelbook',
+    category: 'tools',
+    description: 'Browse the active Multiconfig bank by scan list, name or memory number.',
+    descriptionKey: 'appDescription_channelbook',
+    author: 'armel',
+    label: 'Channel Book'
+  });
   assert.equal(catalog.appDetails('FutureApp.app').category, 'other');
   assert.equal(catalog.appDetails('FutureApp.app').author, '');
   assert.equal(catalog.appDetails('Snake.app').author, 'mrkusypl');
@@ -162,7 +170,7 @@ test('adds presentation metadata without changing the app binary format', () => 
   assert.deepEqual(catalog.appDetails('GeoNav.app'), {
     id: 'geonav',
     category: 'tools',
-    description: 'Azimuth, distance and elevation from the APRS position to a radiosonde, opened from Sonde M10, M20, MRZ or RS41.',
+    description: 'Azimuth, distance and elevation from the APRS position to a radiosonde or an APRS station, opened from Sonde M10, M20, MRZ, RS41 or APRS RX.',
     descriptionKey: 'appDescription_geonav',
     author: 'armel'
   });
@@ -187,10 +195,11 @@ test('targets the stable versioned apps archive on GitHub', () => {
 
 test('keeps the current app catalog available when the GitHub API is unavailable', () => {
   const apps = catalog.fallbackApps();
-  assert.equal(apps.length, 23);
+  assert.equal(apps.length, 49);
   assert.equal(apps[0].label, 'ACARS RX');
-  assert.match(apps[0].url, /raw\.githubusercontent\.com\/.*\/v6\.1\.0\/ACARSRX\.app$/);
-  assert.deepEqual(catalog.fallbackApps({ version: '6.0.0', path: 'archive/apps/v6.0.0' }), []);
+  assert.equal(apps.at(-1).label, 'Tone Call');
+  assert.match(apps[0].url, /raw\.githubusercontent\.com\/.*\/v7\.0\.0\/ACARSRX\.app$/);
+  assert.deepEqual(catalog.fallbackApps({ version: '6.1.0', path: 'archive/apps/v6.1.0' }), []);
 });
 
 test('reads the app identity and version from a FAP1 header', () => {
@@ -239,7 +248,7 @@ test('compares app versions numerically and treats a release as newer than its p
 
 test('provides dedicated SVG pictograms for every catalog app and keeps a monogram fallback', () => {
   [
-    'acarsrx', 'aisrx', 'aprsdigi', 'aprsedit', 'aprsrx', 'aprstx', 'atisdscrx', 'atisrx', 'beacon', 'beam', 'breakout', 'broadcastfm',
+    'acarsrx', 'aisrx', 'aprsdigi', 'aprsedit', 'aprsrx', 'aprstx', 'atisdscrx', 'atisrx', 'beacon', 'beam', 'breakout', 'broadcastfm', 'channelbook',
     'cwdecode', 'cwkeyer', 'cwmem', 'cwmemedit', 'cwqsoauto', 'cwtrainer', 'cwusb', 'cube3d', 'epirb406', 'flashmap', 'foxhunt', 'hellmaze', 'minesweeper',
     'plasma', 'pocsagrx', 'qrmap', 'rapidroll', 'resistor', 'scan406', 'sigfinder', 'snake', 'sokoban', 'sondem10', 'sondem20', 'sondemrz', 'sonders41', 'spaceimpact',
     'spectrum3d', 'sstv', 'systeminfo', 'tetris', 'tonecall'

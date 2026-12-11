@@ -7,10 +7,25 @@ From 2026.10.0 on, UV Studio+ uses calendar versions (year.month.release), and A
 shows which UV Studio release it is based on. Earlier releases were numbered
 `<UV Studio version>-w8lbz.<N>`. Builds on the test site show `+test.<commit>`.
 
-## Unreleased
+## 2026.12.0 (2026-12-10)
+
+Based on UV Studio 3.0.0.
 
 - Moved to https://ko4cgq.github.io/uvstudio-plus/ (repo: github.com/KO4CGQ/uvstudio-plus). Old links forward
   there; the Claude plugin is now added with `/plugin marketplace add KO4CGQ/uvstudio-plus`.
+- On a phone, tapping Third-party projects keeps the sidebar open so its Projects and Firmwares
+  entries can be picked; picking one closes it, as other pages do.
+
+Merged UV Studio 3.0.0:
+
+- Third-party projects: a new sidebar page listing community projects and firmwares for the radio.
+- Firmware Flash: after a flash, the restarted radio is found again; if the browser needs
+  permission, it asks you to select the radio's USB port. The log shows the USB device of each
+  opened port, which tells a radio still in bootloader mode from one that doesn't answer.
+- Firmware catalog: adds F4HWN Service; drops the rolling development build and Quansheng stock.
+- Firmware Slots: safe slot reordering fixed on Fusion; apps come from the v7.0.0 archive.
+- Apps: Channel Book browses the active Multiconfig bank by scan list, name or memory number;
+  GeoNav also opens from APRS RX, for the distance and bearing to an APRS station.
 
 ## 2026.11.1 (2026-11-02)
 
